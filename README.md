@@ -119,7 +119,33 @@ mpv --script=360plugin.lua --script-opts=360plugin-enabled=yes,360plugin-hwdec=a
 
 # Controls
 
-You can press `?` to show all of the keyboard controls on screen at any time.
+## Window toolbar
+
+Start with **Flat at 90 degrees** for ordinary viewing. For a wider view
+with people near the edges, try **Stereographic**. Click either button
+to compare them at the same zoom. Hover over a projection for its trade-off.
+
+The suggestion on the right reads **Keep** or **Try**. Click it to apply
+the suggested output. The viewer never switches automatically. It recommends
+Flat up to a 90-degree diagonal in the visible flat view and Stereographic
+above that. The estimate accounts for a centered portrait crop, which
+removes the outer edges. It uses the same flat reference for all projections
+and does not analyze video content or detect the source format.
+
+The first row controls playback, zoom, centering, eye selection, portrait
+crop and motion recording. **More** shows the source settings, stereo
+output modes, specialty projections and preview resolution. Press `?`
+for a shortcut guide or `T` (Shift+t) to hide or show the toolbar.
+
+The toolbar reserves space inside the window, reducing the displayed
+picture size. It hides in fullscreen, with mpv's built-in controller
+enabled (`360plugin-osc=yes`), or with `--keepaspect=no`. The toolbar
+does not appear in rendered clips. Set `toolbar=no` to start with it
+hidden or `start_fov=110` to restore the previous zoom in
+`script-opts/360plugin.conf`. With the launchers, you can also pass
+`--script-opts-append=360plugin-start_fov=110`.
+
+## Keyboard and mouse
 
 When the player is started, if the script is automatically enabled, you'll be
 looking straight forwards. If not type:
@@ -158,9 +184,11 @@ Additional controls:
 
 Advanced projection controls:
 
-90% of modern VR releases work perfectly with the defaults of 180 degree
-'hequirect' projection so you shouldn't need these unless playing older or
-unusually formatted content:
+Match the input projection to the file. For side-by-side, half-equirectangular
+VR180 use the defaults (`hequirect`, 180 degrees, SBS). For a full
+equirectangular stereo 360 source use `equirect`, 360 degrees and the
+file's stereo layout. Use `fisheye` only for a corresponding lens image.
+Leave the other input projections alone unless the source uses that mapping.
 
 - `r` toggle stereo mode between top/bottom and side-by-side
 - `b` cycle input fov bounds between 180, 360 and 90
@@ -195,7 +223,7 @@ If people look warped, the distortion has two independent sources:
 1. Projection distortion - tweakable. The default output projection is
    `flat` (rectilinear): straight lines stay straight, but radial
    stretching grows steeply with FOV, smearing objects near the frame
-   edges. At the default `d_fov=110` this is visible; at 130+ it is
+   edges. At `d_fov=110` this is visible; at 130+ it is
    severe; below about 70-80 it is nearly gone. Counterintuitively,
    zooming *in* reduces distortion and zooming *out* adds it, and a
    subject looks most natural centered, worst in a corner at wide FOV.
@@ -208,21 +236,17 @@ To compensate for (1):
 
 - Keep `d_fov` in the 70-100 range and keep the subject centered.
 - Cycle the output projection with `2`:
-  - `flat` (rectilinear) - straight architecture, worst for people at
-    wide FOV.
-  - `sg` (stereographic) - keeps face and body proportions natural even
-    at wide FOV; straight lines bow outward (mild barrel look). Often the
-    most "realistic" for people-centric framing.
-  - `pannini` - the classic wide-angle compromise: verticals stay
-    straight, much less edge stretching than `flat`, faces stay close to
-    natural. A good default when both people and interiors are in frame.
-  - `cylindrical` - no horizontal stretching at any FOV and verticals stay
-    straight, but horizontal lines curve away from the center line. Best
-    for very wide panoramic framing; people keep natural width but can
-    look slightly compressed vertically off-center.
+  - `flat` (rectilinear) keeps straight lines straight.
+  - `sg` (stereographic) reduces edge stretching at wider angles.
+    Straight lines can bow.
+  - `pannini` is a specialty wide view that keeps verticals straight.
+    Zoom responds differently in this mode.
+  - `cylindrical` suits panoramas. Horizontal lines away from the
+    horizon curve.
 
-The active output projection is recorded into the export command, so a
-section recorded in `sg` or `pannini` mode renders with the same look.
+The projection selected when recording stops applies to the entire
+exported section. Stop recording, change projection, then start a new
+section to keep both views.
 Note that mouse-look panning at wide FOV always shows some "swimming" at
 the frame edges regardless of projection - that is inherent to
 reprojecting a sphere onto a flat frame.

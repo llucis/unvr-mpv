@@ -21,6 +21,9 @@ local opts = {
 	-- res_up/res_down keys step through (432, 540, 648, ...; max 2160).
 	-- Preview only - recorded sections always export at 1080p height.
 	["start_height"]=480,
+	["start_fov"]=90,
+	["toolbar"]=true,
+	["toggle_toolbar"]="T",
 	["toggle_vr360"]="v",
 	["cycle_input"]="1",
 	["cycle_output"]="2",
@@ -38,7 +41,7 @@ local opts = {
 	["zoom_out"]="-",
 	["wzoom_out"]="WHEEL_DOWN",
 	["wzoom_in"]="WHEEL_UP",
-	["reset_view"]="0",
+	["reset_view"]="TAB",
 	["switch_stereo"]="r",
 	["switch_eye"]="t",
 	["switch_scaler"]="e",
@@ -108,8 +111,8 @@ local outputProjection    = "flat"
 
 
 local idfov=180.0
-local dfov=110.0
-local last_dfov  = 110.0
+local dfov=math.max(30, math.min(150, opts.start_fov))
+local last_dfov = dfov
 local init_dfov = 0.0
 
 
@@ -175,7 +178,7 @@ local startTime = nil
 
 local filterIsOn = false
 
-local mousePos = {}
+local toolbar = {buttons={}, expanded=false}
 local lasttimePos = nil
 local recordingTimePos = nil
 local filename = nil
@@ -306,8 +309,14 @@ end
 
 local updateAwaiting = false
 
+local updateFilters
+local pendingUpdate = false
 local updateComplete = function()
 	updateAwaiting = false
+	if pendingUpdate and filterIsOn then
+		pendingUpdate = false
+		updateFilters()
+	end
 end
 
 local printRecordingStatus = function()
@@ -320,19 +329,22 @@ local printRecordingStatus = function()
 	end
 end
 
-local updateFilters = function ()
-	local filterString = string.format("@vrrev:%sv360=%s:%s:reset_rot=1:in_stereo=%s:out_stereo=%s:id_fov=%s:d_fov=%.3f:yaw=%.3f:pitch=%s:roll=%.3f:w=%s*192.0:h=%.3f*108.0:h_flip=%s:interp=%s,setsar=sar=%.3f%s%s",in_flip,inputProjection,outputProjection,in_stereo,out_stereo,idfov,dfov,yaw,pitch,roll,res,res,h_flip,scaling,sarOutput,anaglyph_filter,cropClause(res*192.0, res*108.0))
-	if not filterIsOn then
-		mp.command_native_async({"no-osd", "vf", "add", filterString}, updateComplete)
-		filterIsOn=true
-	elseif not updateAwaiting then
-		updateAwaiting=true
-		mp.command_native_async({"no-osd", "vf", "set", filterString}, updateComplete)
+updateFilters = function ()
+	if updateAwaiting then
+		pendingUpdate = true
+		writeHeadPositionChange()
+		return
 	end
+	updateAwaiting = true
+	-- One label for the entire graph lets vf add replace only our filters.
+	local filterString = string.format("@vrrev:lavfi=[%sv360=%s:%s:reset_rot=1:in_stereo=%s:out_stereo=%s:id_fov=%s:d_fov=%.3f:yaw=%.3f:pitch=%s:roll=%.3f:w=%d:h=%d:h_flip=%s:interp=%s,setsar=sar=%.3f%s%s]",in_flip,inputProjection,outputProjection,in_stereo,out_stereo,idfov,dfov,yaw,pitch,roll,res*192,res*108,h_flip,scaling,sarOutput,anaglyph_filter,cropClause(res*192, res*108))
+	filterIsOn = true
+	mp.command_native_async({"no-osd", "vf", "add", filterString}, updateComplete)
 	writeHeadPositionChange()
 end
 
 local mouse_btn0_cb = function ()
+	if toolbar.click() then return end
 	dragging = not dragging
 	if dragging then
 		mp.set_property("cursor-autohide", "always")
@@ -342,14 +354,15 @@ local mouse_btn0_cb = function ()
 end
 
 local mouse_pan = function ()
+	local MousePosx, MousePosy = mp.get_mouse_pos()
+	if toolbar.move(MousePosx, MousePosy) then return end
 	if dragging then
-
-		local MousePosx, MousePosy = mp.get_mouse_pos()
-		local osd_w, osd_h = mp.get_property("osd-width"), mp.get_property("osd-height")
-
-
-		local yawpc 	= ((MousePosx/osd_w)-0.5)*180
-		local pitchpc   = -((MousePosy/osd_h)-0.5)*180
+		local d = mp.get_property_native("osd-dimensions")
+		if not d then return end
+		local w, h = d.w - d.ml - d.mr, d.h - d.mt - d.mb
+		if w <= 0 or h <= 0 then return end
+		local yawpc = (math.max(0, math.min(1, (MousePosx-d.ml)/w))-0.5)*180
+		local pitchpc = -(math.max(0, math.min(1, (MousePosy-d.mt)/h))-0.5)*180
 
 		local updateCrop = false
 
@@ -562,11 +575,16 @@ local cycleInputProjection = function()
 	updateFilters()
 end
 
-local cycleOutputProjection = function()
-	outputProjectionInd = outputProjectionInd % #outputProjections + 1
+local selectOutput = function(index)
+	if index == outputProjectionInd then return end
+	outputProjectionInd = index
 	outputProjection    = outputProjections[outputProjectionInd]
 	mp.osd_message(string.format("Output projection: %s",outputProjection),0.5)
 	updateFilters()
+end
+
+local cycleOutputProjection = function()
+	selectOutput(outputProjectionInd % #outputProjections + 1)
 end
 
 
@@ -600,32 +618,21 @@ local binding_by_name = function(lookup)
 	end
 end
 
-local build_help_string = function()
-	return table.concat({ "Default keyboard & mouse controls:\n",
-	binding_by_name("show_help"), " = show help\n",
-	binding_by_name("res_up"), ",", binding_by_name("res_down"), " = adjust quality\n",
-	"Mouse Click = look around\n",
-	binding_by_name("roll_left"), ",", binding_by_name("roll_right"), " = roll head\n",
-	"Mouse Wheel = zoom\n",
-	binding_by_name("switch_stereo"),	" = switch stereo Mode\n",
-	binding_by_name("switch_eye"), 		" = switch eye side\n",
-	binding_by_name("switch_scaler"), 	" = switch scaler\n",
-	binding_by_name("switch_output_sbs"), 	" = toggle side by side output\n",
-	binding_by_name("vertical_crop"), 	" = cycle vertical crop\n",
-	binding_by_name("toggle_smooth"), 	" = toggle mouse smoothing\n",
-	binding_by_name("new_log_session"),	" = start/stop motion recording\n",
-	binding_by_name("cycle_input"), ",", binding_by_name("cycle_output"), " = cycle in and out projections\n",
-	binding_by_name("reset_view"), " = center view\n"
-	})
-end
-
-local help_string = nil
-
-local showHelp = function()
-	if help_string == nil then
-		help_string = build_help_string()
-	end
-	mp.osd_message(help_string, 10)
+local function showHelp()
+	local o = opts
+	mp.osd_message(table.concat({
+		o.toggle_toolbar.."  Toolbar     "..o.toggle_vr360.."  VR on/off",
+		"Click  Mouse-look     "..o.toggle_smooth.."  Smooth",
+		o.pitch_up.." "..o.yaw_down.." "..o.pitch_down.." "..o.yaw_up.."  Look     "..o.reset_view.."  Center",
+		o.zoom_in.." "..o.zoom_out.."  Zoom     "..o.roll_left.." "..o.roll_right.."  Roll",
+		o.cycle_output.."  Output projection",
+		o.cycle_input.."  Source projection",
+		o.switch_bounds.."  Source FOV     "..o.switch_stereo.."  SBS/TB",
+		o.switch_eye.."  Eye     "..o.switch_output_sbs.."  Output mode",
+		o.vertical_crop.."  Crop     "..o.switch_scaler.."  Scaler",
+		o.res_up.." "..o.res_down.."  Preview resolution",
+		o.new_log_session.."  Record motion",
+	}, "\n"), 8)
 end
 
 local closeCurrentLog = function()
@@ -694,10 +701,191 @@ local startNewLogSession = function()
 	end
 end
 
+-- Compare the diagonal of a hypothetical flat view after the centered crop.
+-- This keeps the suggestion stable when switching projections at the same zoom.
+local function suggestedOutput()
+	local fraction = 1
+	if verticalCropInd ~= 0 and outputMode == '2d' then
+		local a = verticalAspects[verticalCropInd]
+		local w = math.min(16, 9*a.w/a.h)
+		local h = math.min(9, 16*a.h/a.w)
+		fraction = math.sqrt((w*w+h*h)/(16*16+9*9))
+	end
+	if math.tan(math.rad(dfov/2))*fraction > 1 then return 2 end
+	return 1
+end
+
+local function hitTest(x, y)
+	for _, b in ipairs(toolbar.buttons) do
+		if x >= b.x and x < b.x+b.w and y >= b.y and y < b.y+b.h then
+			return b
+		end
+	end
+end
+
+function toolbar.click()
+	local x, y = mp.get_mouse_pos()
+	if not toolbar.top or y < toolbar.top then return false end
+	local b = hitTest(x, y)
+	if b then b.action() end
+	return true
+end
+
+function toolbar.move(x, y)
+	local inside = toolbar.top and y >= toolbar.top or false
+	if inside ~= toolbar.inside then
+		toolbar.inside = inside
+		if dragging then
+			mp.set_property("cursor-autohide", inside and "no" or "always")
+		end
+	end
+	if toolbar.hover ~= hitTest(x, y) then toolbar.draw() end
+	return inside
+end
+
+local function hideToolbar()
+	if not toolbar.top then return end
+	toolbar.overlay:remove()
+	toolbar.buttons = {}
+	toolbar.top, toolbar.hover = nil, nil
+	if toolbar.inside and dragging then mp.set_property("cursor-autohide", "always") end
+	toolbar.inside = false
+	mp.set_property_number("video-margin-ratio-bottom", toolbar.margin)
+end
+
+-- Draw in OSD pixels. Each 760-unit row folds into two groups in a narrow
+-- window. The rectangles used for drawing also define the mouse targets.
+function toolbar.draw()
+	local w, h = mp.get_osd_size()
+	if not opts.enabled or not opts.toolbar or not w or w <= 0 or h <= 0
+		or mp.get_property_bool("fullscreen") or not mp.get_property_bool("keepaspect")
+		or mp.get_property_bool("osc") then
+		hideToolbar()
+		return
+	end
+	local narrow = w < 660
+	local rows = (toolbar.expanded and 3 or 2) * (narrow and 2 or 1)
+	local scale = math.min(1.35, w/(narrow and 380 or 760), h*0.40/(rows*34+8))
+	local height = math.ceil((rows*34+8)*scale)
+	local top = h-height
+	if not toolbar.top or top ~= toolbar.top or h ~= toolbar.h then
+		mp.set_property_number("video-margin-ratio-bottom", math.max(toolbar.margin, height/h))
+	end
+	toolbar.top, toolbar.h = top, h
+	toolbar.buttons = {}
+	local ass = {}
+	local function rect(x, y, width, height, color)
+		ass[#ass+1] = string.format(
+			"{\\an7\\pos(%d,%d)\\bord0\\shad0\\1c&H%s&\\p1}m 0 0 l %d 0 %d %d 0 %d",
+			x, y, color, width, width, height, height)
+	end
+	local function label(x, y, value, color, size, bold)
+		local safe = value:gsub("{", "\\{")
+		ass[#ass+1] = string.format(
+			"{\\an5\\pos(%d,%d)\\fnArial\\fs%.2f\\bord0\\shad0\\b%d\\1c&H%s&}%s",
+			x, y, size*scale, bold and 1 or 0, color, safe)
+	end
+	-- ASS colors are BGR.
+	rect(0, top, w, height, "201914")
+	local mx, my = mp.get_mouse_pos()
+	local groupWidth = narrow and w or w/2
+	local group, offset = 0, 0
+	local hint
+	local function button(units, title, key, action, state, description)
+		local row = narrow and group or math.floor(group/2)
+		local base = narrow and 0 or group%2*groupWidth
+		local x = math.floor(base+offset*groupWidth/380+3*scale)
+		local y = math.floor(top+(7+row*34)*scale)
+		local bw = math.floor(base+(offset+units)*groupWidth/380-3*scale)-x
+		local bh = math.floor(28*scale)
+		offset = offset+units
+		if offset == 380 then group, offset = group+1, 0 end
+		if key then
+			local shortcut = opts[key]
+			action = bindings[shortcut].fn
+			key = shortcut == "TAB" and "Tab" or shortcut
+		end
+		local hover = action and mx >= x and mx < x+bw and my >= y and my < y+bh
+		if hover then hint = description end
+		local bg = state == "record" and "453596" or state == "active" and "665221"
+			or state == "tip" and "413123" or "362D25"
+		if action then
+			table.insert(toolbar.buttons, {x=x,y=y,w=bw,h=bh,action=action})
+			rect(x,y,bw,bh,hover and "68513B" or bg)
+			if state == "active" or hover then rect(x,y+bh-2,bw,2,"CCDF64") end
+		end
+		local cy = math.floor(y+bh/2)
+		local shortcut = key and (" ["..key.."]") or ""
+		if (#title+#shortcut)*6.5*scale > bw then shortcut = "" end
+		local size = math.min(16, bw/(scale*math.max(1,#title+#shortcut)*0.48))
+		label(math.floor(x+bw/2),cy,title..shortcut,
+			state == "tip" and "D4EB85" or "F9F5EE",size,state == "active" or not action)
+	end
+
+	local paused = mp.get_property_bool("pause")
+	button(108, paused and "Play [Space]" or "Pause [Space]", nil, function() mp.commandv("cycle","pause") end)
+	button(60, "Out", "zoom_out")
+	button(60, string.format("%g°",dfov))
+	button(56, "In", "zoom_in")
+	button(96, "Center", "reset_view")
+	button(82, h_flip == "0" and "Eye L" or "Eye R", "switch_eye", nil, nil, "Switch left / right source eye")
+	local crop = outputMode == "2d" and verticalAspects[verticalCropInd]
+	button(86, crop and crop.label or "Crop", "vertical_crop", nil, crop and "active")
+	button(90, file_object and "Stop" or "Record", "new_log_session", nil, file_object and "record",
+		"Start / stop a motion log for export")
+	button(68, "Help", "show_help")
+	button(54, toolbar.expanded and "Less" or "More", nil, function()
+		toolbar.expanded = not toolbar.expanded
+	end, nil, "Source format, specialty views and quality")
+
+	local names = {"Flat","Stereographic","Pannini","Cylindrical"}
+	local descriptions = {
+		"Straight lines, stretched edges at wide FOV",
+		"Less edge stretch, but lines can bow",
+		"Specialty wide view with upright verticals",
+		"Panoramas with curved horizontal lines",
+	}
+	button(128, outputProjectionInd > 2 and names[outputProjectionInd] or "Projection", "cycle_output",
+		nil, outputProjectionInd > 2 and "active", "Cycle all four output projections")
+	local function projection(i, units)
+		button(units, names[i], nil, function() selectOutput(i) end, i == outputProjectionInd and "active", descriptions[i])
+	end
+	projection(1,86)
+	projection(2,166)
+	-- Fill the advice area last so hover hints can use it too.
+	local adviceGroup = group
+	if toolbar.expanded then
+		group = group+1
+		button(142, "In  "..inputProjection, "cycle_input", nil, nil, "Match the source. VR180 usually uses hequirect")
+		button(84, string.format("%g°",idfov), "switch_bounds", nil, nil, "Source FOV. Use In / Out to zoom")
+		button(66, in_stereo:upper(), "switch_stereo", nil, nil, "Source layout: side by side / top and bottom")
+		button(88, outputMode, "switch_output_sbs", nil, nil, "Output mode: 2D, stereo or anaglyph")
+		projection(3,84)
+		projection(4,102)
+		button(56, "-", "res_down")
+		button(82, res*108 .. "p")
+		button(56, "+", "res_up")
+	end
+	group = adviceGroup
+	local tip = suggestedOutput()
+	local reason = tip == 1 and "straight lines" or "less edge stretch"
+	local prefix = (tip == outputProjectionInd and "Keep " or "Try ")..names[tip]
+	button(380, hint or prefix.."  /  "..reason, nil, function() selectOutput(tip) end, "tip")
+	toolbar.hover = hitTest(mx,my)
+	toolbar.overlay.res_x, toolbar.overlay.res_y = w, h
+	toolbar.overlay.data = table.concat(ass, "\n")
+	toolbar.overlay:update()
+end
+
+local function toggleToolbar()
+	opts.toolbar = not opts.toolbar
+end
+
 local isWindows = package.config:sub(1,1) == '\\'
 
 local onExit = function()
 	local command = closeCurrentLog()
+	if opts.enabled and filterIsOn then toolbar.draw() end
 	if command ~= '' then
 		ffmpegCommandList[#ffmpegCommandList+1] = command
 	end
@@ -792,10 +980,21 @@ end
 
 local recordingStatusTimer = nil
 
+local function withToolbarRefresh(fn)
+	return function()
+		fn()
+		toolbar.draw()
+	end
+end
+
 local initFunction = function()
 	save_props()
 	for key, pref in pairs(bindings) do
-		mp.add_forced_key_binding(key, pref["name"], pref["fn"], pref["flags"])
+		local fn = pref.fn
+		if fn ~= mouse_pan and pref.name ~= "toggle_vr360" then
+			fn = withToolbarRefresh(fn)
+		end
+		mp.add_forced_key_binding(key, pref.name, fn, pref.flags)
 	end
 
 	mp.set_property("osc", opts["osc"])
@@ -805,6 +1004,11 @@ local initFunction = function()
 		mp.set_property("fullscreen", "yes")
 	end
 	mp.set_property("osd-font-size", opts["osd-font-size"])
+	toolbar.margin = mp.get_property_number("video-margin-ratio-bottom", 0)
+	toolbar.overlay = toolbar.overlay or mp.create_osd_overlay("ass-events")
+	for _, name in ipairs({"osd-width","osd-height","fullscreen","keepaspect","osc","pause"}) do
+		mp.observe_property(name, "native", toolbar.draw)
+	end
 
 	mp.register_event("end-file", onExit)
 	mp.register_event("shutdown", onExit)
@@ -820,13 +1024,16 @@ local teardownFunction = function()
 		recordingStatusTimer = nil
 	end
 	filterIsOn = false
-	updateAwaiting = true
+	pendingUpdate = false
+	dragging = false
+	mp.unobserve_property(toolbar.draw)
+	hideToolbar()
 	mp.unregister_event(onExit)
 	onExit()
 	-- Remove bindings before to avoid updating the filter with mouse movements
 	restore_keybinds()
 	-- Remove filter before restoring hardware acceleration to avoid potential errors
-	mp.command_native({"no-osd", "vf", "remove", "@vrrev"}, updateComplete)
+	mp.command_native({"no-osd", "vf", "remove", "@vrrev"})
 	restore_props()
 end
 
@@ -841,6 +1048,7 @@ local toggleVR = function()
 end
 
 bindings = {
+	[opts.toggle_toolbar]	=	{name="toggle_toolbar",		fn=toggleToolbar		},
 	[opts.toggle_vr360]		=	{name="toggle_vr360",		fn=toggleVR				},
 	[opts.cycle_input]		=	{name="cycle_input",		fn=cycleInputProjection },
 	[opts.cycle_output]		=	{name="cycle_output",		fn=cycleOutputProjection },
