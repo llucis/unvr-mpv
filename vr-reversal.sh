@@ -59,4 +59,5 @@ if [[ ${#args[@]} -eq 0 ]]; then
     args=(--force-window --idle=once)
 fi
 
-exec "$PLAYER" --script="$SCRIPT_DIR/360plugin.lua" --script-opts="$opts" "${args[@]}"
+export UNVR_CONFIG="$SCRIPT_DIR/script-opts/360plugin.conf"
+exec "$PLAYER" --keep-open=yes --keep-open-pause=yes --script="$SCRIPT_DIR/360plugin.lua" --script-opts="$opts" "${args[@]}"

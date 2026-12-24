@@ -5,6 +5,9 @@
 -- The following default key bindings can also be reconfigured in the same way
 -- (including via CLI) without editing this script at all.
 local opts = {
+	recordings_dir="",
+	render_dir="",
+	gpu_render=true,
 	["enabled"]=false,
 	-- GPU decode acceleration. "no" (default) disables hardware decoding while
 	-- the plugin is active. Any other value is passed to mpv's hwdec property;
@@ -16,7 +19,7 @@ local opts = {
 	-- off -> each aspect in vertical_aspects -> off. Only applies in the flat
 	-- 2d output mode; the recorded ffmpeg export crops to match the view.
 	["vertical_crop"]="x",
-	["vertical_aspects"]="9:16,2:3,3:4,1:1",
+	["vertical_aspects"]="3:4,9:16,2:3,1:1",
 	-- Initial preview render height in pixels, snapped to the 108px grid the
 	-- res_up/res_down keys step through (432, 540, 648, ...; max 2160).
 	-- Preview only - recorded sections always export at 1080p height.
@@ -56,7 +59,48 @@ local opts = {
 	["fullscreen"]="no",
 	["osd-font-size"]=30
 }
-(require 'mp.options').read_options(opts)
+local utils = require 'mp.utils'
+local isWindows = package.config:sub(1,1) == '\\'
+-- Launcher sessions use only the bundled plugin config and explicit options.
+-- Keep normal mpv configuration (input.conf, other scripts, etc.) intact.
+local config = os.getenv("UNVR_CONFIG")
+if config and config ~= "" then
+	local function setOption(key, value)
+		local kind = type(opts[key])
+		if kind == "boolean" then
+			if value == "yes" then value = true
+			elseif value == "no" then value = false
+			else value = nil end
+		elseif kind == "number" then
+			value = tonumber(value)
+		elseif kind == "nil" then
+			mp.msg.warn("Unknown plugin option: "..key)
+			return
+		end
+		if value == nil then
+			mp.msg.warn("Invalid value for "..key..", keeping default")
+		else
+			opts[key] = value
+		end
+	end
+	local f, err = io.open(config, "r")
+	if f then
+		mp.msg.verbose("Launcher plugin config:", config)
+		for line in f:lines() do
+			local k, v = line:match("^%s*([%w_%-]+)%s*=%s*(.-)%s*$")
+			if k then setOption(k, v) end
+		end
+		f:close()
+	else
+		mp.msg.warn("Using built-in plugin defaults: "..err)
+	end
+	for name, value in pairs(mp.get_property_native("options/script-opts", {})) do
+		local key = name:match("^360plugin%-(.+)$")
+		if key then setOption(key,value) end
+	end
+else
+	require("mp.options").read_options(opts)
+end
 
 local saved_props = {
 	["hwdec"] 			= "NIL",
@@ -188,25 +232,236 @@ local fileobjectFilename = ''
 local videofilename = ''
 local file_object      = nil
 
-local ffmpegCommandList = {}
+local function absolute(path)
+	if path == "" then return mp.get_property("working-directory") end
+	path = mp.command_native({"expand-path",path})
+	return utils.join_path(mp.get_property("working-directory"), path)
+end
 
-local openNewLogFile = function()
-	fileobjectNumber = fileobjectNumber+1
+local logs = absolute(opts.recordings_dir)
+local renders = absolute(opts.render_dir)
+mp.msg.verbose("Motion logs:", logs, "Rendered video:", renders)
+local outputPath, batchPath, latest, rendering
+
+local function report(message)
+	mp.msg.error(message)
+	mp.osd_message(message, 4)
+end
+
+local function run(args)
+	local result = mp.command_native({name="subprocess",args=args,playback_only=false})
+	return result and result.status == 0
+end
+
+local function quotePS(s)
+	return "'"..s:gsub("'", "''").."'"
+end
+
+local function powershell(code)
+	return run({"powershell.exe","-NoProfile","-NonInteractive","-Command",
+		"$ErrorActionPreference='Stop'; "..code})
+end
+
+local function ensureDir(path)
+	local info = utils.file_info(path)
+	if info and info.is_dir then return true end
+	local ok
+	if isWindows then
+		ok = powershell("[void][IO.Directory]::CreateDirectory("..quotePS(path)..")")
+	else
+		ok = run({"mkdir","-p",path})
+	end
+	if not ok then report("Cannot create folder: "..path) end
+	return ok
+end
+
+-- Reserve new files exclusively, even when two players record the same source.
+local function reserve(path)
+	if isWindows then
+		-- Avoid starting PowerShell on each Record click on local volumes.
+		if run({"fsutil.exe","file","createnew",path,"0"}) then return true end
+		if utils.file_info(path) then return false end
+		return powershell("[IO.File]::Open("..quotePS(path)..",'CreateNew','Write').Dispose()")
+	end
+	return run({"sh","-c",'set -C; : > "$1"',"unvr",path})
+end
+
+local function openFolder(path)
+	if not ensureDir(path) then return end
+	local app = isWindows and "explorer.exe" or (mp.get_property("platform") == "darwin" and "open" or "xdg-open")
+	if isWindows then path = path:gsub("/", "\\") end
+	local result = mp.command_native({name="subprocess",args={app,path},detach=true,playback_only=false})
+	if not result or result.status ~= 0 then report("Cannot open folder: "..path) end
+end
+
+local function openNewLogFile()
 	videofilename = mp.get_property('filename')
 	filename = mp.get_property('path')
-	if videofilename == nil or filename == nil then
-		mp.osd_message('Cannot start motion recording: no input file is loaded', 2.5)
+	if not videofilename or not filename or not mp.get_property("time-pos") then
+		report("Cannot record until a video is playing")
 		return false
 	end
-	fileobjectFilename = string.format('%s_3dViewHistory_%s.txt',videofilename,fileobjectNumber)
-	file_object = io.open(fileobjectFilename, 'w')
-	if file_object == nil then
-		mp.osd_message('Cannot create motion log ' .. fileobjectFilename, 2.5)
+	if filename:find("[\r\n]") or (isWindows and filename:find('"')) then
+		report("Cannot save a conversion command for this source path")
 		return false
 	end
+	if not ensureDir(logs) or not ensureDir(renders) then return false end
+	if not filename:match("^%a[%w+.-]*://") then filename = absolute(filename) end
+	-- Keep filter syntax and shell metacharacters out of generated basenames.
+	videofilename = videofilename:gsub("[%c%[%],;:'\"\\/$`]", "_")
+	repeat
+		fileobjectNumber = fileobjectNumber+1
+		fileobjectFilename = string.format('%s_3dViewHistory_%d.txt',videofilename,fileobjectNumber)
+		outputPath = utils.join_path(renders,string.format('%s_2d_%03d.mp4',videofilename,fileobjectNumber))
+		local path = utils.join_path(logs,fileobjectFilename)
+		if not utils.file_info(path) and not utils.file_info(outputPath) then
+			if reserve(path) then
+				file_object = io.open(path,"a")
+				if not file_object then report("Cannot write "..path) end
+				break
+			elseif not utils.file_info(path) then
+				report("Cannot create "..path)
+				return false
+			end
+		end
+	until false
 	lasttimePos = nil
 	recordingTimePos = nil
-	return true
+	return file_object ~= nil
+end
+
+-- FFmpeg parses filtergraph punctuation and option values in separate passes.
+local function filterPath(path)
+	if isWindows then path = path:gsub("\\","/") end
+	path = path:gsub("([\\':])","\\%1")
+	return (path:gsub("([\\'%[%],;])","\\%1"))
+end
+
+local function ffmpegArgs(job, log)
+	return {"ffmpeg","-nostdin","-n","-ss",job.start,"-i",job.source,"-to",job.stop,
+		"-copyts","-filter_complex",job.graph..",sendcmd=filename="..filterPath(log),
+		"-avoid_negative_ts","make_zero","-preset","slower","-crf","17",job.output}
+end
+
+local function shellQuote(s)
+	if isWindows then return '"'..s:gsub("%%","%%%%")..'"' end
+	return "'"..s:gsub("'","'\\''").."'"
+end
+
+local function commandLine(job, batch)
+	local args = ffmpegArgs(job,job.log)
+	for i, arg in ipairs(args) do
+		if i > 1 and not arg:match("^[%w%.%-_]+$") then
+			if batch or not isWindows then
+				args[i] = shellQuote(arg)
+			else
+				-- The log command is parsed by the Python wrapper using shlex.
+				arg = arg:gsub("\\","/")
+				args[i] = '"'..arg:gsub('([\\"])','\\%1')..'"'
+			end
+		end
+	end
+	return table.concat(args," ")
+end
+
+-- The optional helper lives in the launcher checkout. Keep the saved log
+-- portable by retaining its standalone FFmpeg command.
+local function gpuArgs(job)
+	if not opts.gpu_render or not config or config == "" then return end
+	local root = utils.join_path(utils.split_path(config), "..")
+	local wrapper = utils.join_path(root, "unvr")
+	local helper = utils.join_path(root, isWindows and "gpu/unvr-gpu.exe" or "gpu/unvr-gpu")
+	if not utils.file_info(helper) or not utils.file_info(wrapper) then return end
+	return {isWindows and "python" or "python3", wrapper, "--backend", "nvidia",
+		utils.join_path(logs,job.log)}
+end
+
+local function appendBatch(job)
+	local header = ""
+	if not batchPath then
+		local i = 1
+		repeat
+			local suffix = i == 1 and "" or "_"..i
+			local path = utils.join_path(logs,"convert_3dViewHistory"..suffix..(isWindows and ".bat" or ".sh"))
+			if not utils.file_info(path) then
+				if reserve(path) then batchPath = path
+				elseif not utils.file_info(path) then return report("Cannot create "..path) end
+			end
+			i = i+1
+		until batchPath
+		if isWindows then
+			header = '@echo off\nsetlocal DisableDelayedExpansion\nchcp 65001 >nul\npushd "%~dp0" || exit /b 1\n'
+		else
+			header = '#!/bin/sh\ncd "$(dirname "$0")" || exit 1\n'
+			run({"chmod","+x",batchPath})
+		end
+	end
+	local f = io.open(batchPath,"a")
+	if not f then return report("Cannot append to "..batchPath) end
+	local line = commandLine(job,true)
+	local gpu = gpuArgs(job)
+	if gpu then
+		for i,arg in ipairs(gpu) do gpu[i] = shellQuote(arg) end
+		line = table.concat(gpu," ").." || "..line
+	end
+	if isWindows then line = "if not exist "..shellQuote(job.output).." "..line
+	else line = "[ -e "..shellQuote(job.output).." ] || "..line end
+	local ok = f:write(header,line,"\n")
+	if not f:close() or not ok then report("Cannot write "..batchPath) end
+end
+
+local function renderLatest()
+	if rendering then return mp.osd_message("Render already running",2) end
+	if file_object then return mp.osd_message("Stop recording first",2) end
+	local job = latest
+	if not job then return mp.osd_message("Record a section first",2) end
+	if utils.file_info(job.output) then return mp.osd_message("Already exists: "..job.output,3) end
+	if not ensureDir(renders) then return end
+	-- Quitting mpv interrupts an attached subprocess. Keep incomplete files
+	-- separate so that the saved conversion script can retry the section.
+	local gpu = gpuArgs(job)
+	local partial = job.output..".part.mp4"
+	local n = 1
+	while utils.file_info(partial) do
+		n = n+1
+		partial = job.output.."."..n..".part.mp4"
+	end
+	rendering = true
+	local function finished(ok,result,err)
+		if gpu and (not ok or result.status ~= 0) and not utils.file_info(partial) then
+			mp.msg.warn(err or (result and result.stderr) or "GPU unavailable")
+			mp.osd_message("Using FFmpeg CPU render",2)
+			gpu = nil
+			local args = ffmpegArgs(job,utils.join_path(logs,job.log))
+			args[#args] = partial
+			mp.command_native_async({name="subprocess", playback_only=false,
+				capture_stderr=true, args=args},finished)
+			return
+		end
+		rendering = false
+		if ok and result.status == 0 then
+			-- Windows rename refuses an existing target. Use no-clobber mv on Unix.
+			local saved
+			if isWindows then saved = os.rename(partial,job.output)
+			else saved = run({"mv","-n",partial,job.output}) and not utils.file_info(partial) end
+			if saved then mp.osd_message("Saved "..job.output,5)
+			else report("Could not rename completed render: "..partial) end
+		else
+			mp.msg.error(err or (result and result.stderr) or "ffmpeg failed")
+			report("Render failed. Check FFmpeg and the output folder.")
+		end
+		if opts.enabled then toolbar.draw() end
+	end
+	local args = gpu or ffmpegArgs(job,utils.join_path(logs,job.log))
+	if gpu then
+		args[#args+1] = "--output"
+		args[#args+1] = partial
+	else
+		args[#args] = partial
+	end
+	mp.osd_message((gpu and "Trying NVIDIA render: " or "Rendering ")..job.output,2)
+	mp.command_native_async({name="subprocess", playback_only=false,
+		capture_stderr=true, args=args},finished)
 end
 
 local SecondsToClock = function(seconds)
@@ -635,11 +890,10 @@ local function showHelp()
 	}, "\n"), 8)
 end
 
-local closeCurrentLog = function()
-	commandForFinalLog=''
+local closeCurrentLog = function(endTime)
 	if lasttimePos ~= nil and file_object ~= nil then
 
-		finalTimeStamp = mp.get_property("time-pos")
+		local finalTimeStamp = endTime or mp.get_property("time-pos")
 		-- Can be nil while the player is shutting down and the file is already closed
 		if finalTimeStamp == nil then
 			finalTimeStamp = recordingTimePos or lasttimePos
@@ -660,19 +914,22 @@ local closeCurrentLog = function()
 
 		file_object:write('# Suggested ffmpeg conversion command:\n')
 
-		local closingCommandComment = string.format(
-			'ffmpeg -y -ss %s -i "%s" -to %s -copyts -filter_complex "%sv360=%s:%s:in_stereo=%s:out_stereo=%s:reset_rot=1:id_fov=%s:d_fov=%.3f:yaw=%.3f:pitch=%.3f:roll=%.3f:w=1920.0:h=1080.0:interp=cubic:h_flip=%s,setsar=sar=%.3f%s,sendcmd=filename=%s_3dViewHistory_%s.txt" -avoid_negative_ts make_zero -preset slower -crf 17 "%s_2d_%03d.mp4"',
-			startTime, filename, finalTimeStamp, in_flip, inputProjection, outputProjection, in_stereo, out_stereo, idfov, init_dfov, init_yaw, init_pitch, init_roll, h_flip, sarOutput, init_cropFilter, videofilename, fileobjectNumber, videofilename, fileobjectNumber
-		)
-
-				
-		file_object:write('# ' .. closingCommandComment .. '\n')
-		file_object:write('#\n')
-
-		print(closingCommandComment)
-		print('#')
-
-		commandForFinalLog = closingCommandComment
+		local job = {
+			start=tostring(startTime), stop=tostring(finalTimeStamp), source=filename,
+			log=fileobjectFilename, output=outputPath,
+			graph=string.format(
+				'%sv360=%s:%s:in_stereo=%s:out_stereo=%s:reset_rot=1:id_fov=%s:d_fov=%.3f:yaw=%.3f:pitch=%.3f:roll=%.3f:w=1920:h=1080:interp=cubic:h_flip=%s,setsar=sar=%.3f%s',
+				in_flip,inputProjection,outputProjection,in_stereo,out_stereo,idfov,init_dfov,
+				init_yaw,init_pitch,init_roll,h_flip,sarOutput,init_cropFilter)
+		}
+		local ok = file_object:write('# ',commandLine(job,false),'\n#\n')
+		if file_object:close() and ok then
+			latest = job
+			appendBatch(job)
+		else
+			report("Cannot save "..job.log)
+		end
+		file_object = nil
 	end
 	lasttimePos = nil
 	recordingTimePos = nil
@@ -681,11 +938,14 @@ local closeCurrentLog = function()
 		file_object:close()
 		file_object = nil
 	end
-	return commandForFinalLog
 end
 
 local startNewLogSession = function()
 	if file_object == nil then
+		if mp.get_property_bool("eof-reached") then
+			mp.osd_message("Seek back or open another video before recording", 2)
+			return
+		end
 		if not openNewLogFile() then
 			return
 		end
@@ -694,10 +954,7 @@ local startNewLogSession = function()
 	else
 		mp.osd_message(string.format("Stopped Motion Record %s_3dViewHistory_%s.txt",videofilename,fileobjectNumber), 2.5)
 		writeHeadPositionChange()
-		local command = closeCurrentLog()
-		if command then
-			ffmpegCommandList[#ffmpegCommandList+1] = command
-		end
+		closeCurrentLog()
 	end
 end
 
@@ -870,7 +1127,13 @@ function toolbar.draw()
 	local tip = suggestedOutput()
 	local reason = tip == 1 and "straight lines" or "less edge stretch"
 	local prefix = (tip == outputProjectionInd and "Keep " or "Try ")..names[tip]
-	button(380, hint or prefix.."  /  "..reason, nil, function() selectOutput(tip) end, "tip")
+	offset = 230
+	button(72, "Logs", nil, function() openFolder(logs) end, nil, "Open recordings folder")
+	button(78, rendering and "Busy" or "Render", nil, renderLatest, rendering and "active",
+		"Render last stopped recording")
+	group, offset = adviceGroup, 0
+	if tip == 2 then prefix = (tip == outputProjectionInd and "Keep SG" or "Try SG") end
+	button(230, hint or prefix.." / "..reason, nil, function() selectOutput(tip) end, "tip")
 	toolbar.hover = hitTest(mx,my)
 	toolbar.overlay.res_x, toolbar.overlay.res_y = w, h
 	toolbar.overlay.data = table.concat(ass, "\n")
@@ -881,39 +1144,18 @@ local function toggleToolbar()
 	opts.toolbar = not opts.toolbar
 end
 
-local isWindows = package.config:sub(1,1) == '\\'
-
 local onExit = function()
-	local command = closeCurrentLog()
+	closeCurrentLog()
 	if opts.enabled and filterIsOn then toolbar.draw() end
-	if command ~= '' then
-		ffmpegCommandList[#ffmpegCommandList+1] = command
-	end
-	local commands = {}
-	for _, v in pairs(ffmpegCommandList) do
-		if v ~= '' then
-			commands[#commands+1] = v
-		end
-	end
-	if #commands > 0 then
-		local batchname
-		local content
-		if isWindows then
-			batchname = 'convert_3dViewHistory.bat'
-			content = table.concat(commands, ' & ')
-		else
-			batchname = 'convert_3dViewHistory.sh'
-			content = '#!/bin/sh\n' .. table.concat(commands, '\n') .. '\n'
-		end
-		print(content)
-		local batchfile = io.open(batchname, 'w')
-		batchfile:write(content)
-		batchfile:close()
-		if not isWindows then
-			os.execute(string.format("chmod +x '%s'", batchname))
-		end
-		print('Batch processing file created ' .. batchname)
-	end
+end
+
+-- With keep-open, mpv holds the last frame without unloading the file.
+local function onPlaybackEnd(_, reached)
+	if not reached or not file_object then return end
+	writeHeadPositionChange()
+	mp.osd_message("Recording stopped at end of video", 2)
+	closeCurrentLog(mp.get_property("duration"))
+	toolbar.draw()
 end
 
 local requestedHwdec = function()
@@ -1010,6 +1252,7 @@ local initFunction = function()
 		mp.observe_property(name, "native", toolbar.draw)
 	end
 
+	mp.observe_property("eof-reached", "bool", onPlaybackEnd)
 	mp.register_event("end-file", onExit)
 	mp.register_event("shutdown", onExit)
 
@@ -1027,6 +1270,7 @@ local teardownFunction = function()
 	pendingUpdate = false
 	dragging = false
 	mp.unobserve_property(toolbar.draw)
+	mp.unobserve_property(onPlaybackEnd)
 	hideToolbar()
 	mp.unregister_event(onExit)
 	onExit()

@@ -6,7 +6,9 @@ REM mpv is located in this order: MPV_BIN env var (full path to mpv.exe),
 REM mpv.exe next to this file, then mpv.exe on PATH.
 REM Set VR_HWDEC=auto-copy (or nvdec-copy / d3d11va-copy) to enable GPU
 REM decode acceleration; only copy-back modes work with the v360 filter.
-pushd %~dp0
+setlocal
+set "UNVR_CONFIG=%~dp0script-opts\360plugin.conf"
+pushd "%~dp0"
 SET "MPV="
 IF DEFINED MPV_BIN IF EXIST "%MPV_BIN%" SET "MPV=%MPV_BIN%"
 IF NOT DEFINED MPV IF EXIST "%~dp0mpv.exe" SET "MPV=%~dp0mpv.exe"
@@ -26,8 +28,8 @@ IF NOT DEFINED MPV (
 SET HWOPT=
 IF DEFINED VR_HWDEC SET HWOPT=,360plugin-hwdec=%VR_HWDEC%
 IF "%~1"=="" (
-	"%MPV%" --script=360plugin.lua --script-opts=360plugin-enabled=yes%HWOPT% --force-window --idle=once
+	"%MPV%" --keep-open=yes --keep-open-pause=yes --script=360plugin.lua --script-opts=360plugin-enabled=yes%HWOPT% --force-window --idle=once
 ) ELSE (
-	"%MPV%" --script=360plugin.lua --script-opts=360plugin-enabled=yes%HWOPT% %*
+	"%MPV%" --keep-open=yes --keep-open-pause=yes --script=360plugin.lua --script-opts=360plugin-enabled=yes%HWOPT% %*
 )
 popd

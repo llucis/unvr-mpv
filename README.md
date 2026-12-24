@@ -57,9 +57,8 @@ The wrapper:
 
 Run `./vr-reversal.sh --help` for the full usage text.
 
-Note: motion logs and the conversion script are written to the directory you
-launch from, so run the wrapper from a writable directory (ideally the one
-holding your videos).
+Set `recordings_dir` and `render_dir` to choose the output folders
+(see [Recording and rendering](#recording-and-rendering)).
 
 Alternatively, to enable the plugin inside your regular mpv setup, copy
 `360plugin.lua` into `~/.config/mpv/scripts/` and
@@ -93,12 +92,44 @@ To enable GPU decode acceleration on Windows, set the `VR_HWDEC`
 environment variable before launching, e.g. `set VR_HWDEC=auto-copy` (or
 `d3d11va-copy`, `nvdec-copy`).
 
-# GPU acceleration - what it does and does not cover
+# GPU acceleration
 
-The v360 reprojection is a CPU libavfilter filter; mpv has no GPU
-implementation of it, so the projection math always runs on the CPU. What
-*can* be offloaded is video decoding (the other big CPU consumer,
-especially for 4K+ VR sources), using mpv's copy-back hardware decoding
+## NVIDIA exports
+
+The optional `gpu/unvr-gpu` helper uses NVDEC, a CUDA kernel that projects
+the cropped region directly, and H.264 NVENC (preset P4, CQ 17). FFmpeg
+muxes the video with the first audio track, if present, as 192 kb/s AAC.
+Temporary video storage is required in the output folder.
+
+With the helper installed, **Render**, newly generated conversion scripts
+and `./unvr` try NVIDIA automatically. If initialization or rendering fails,
+they use the saved FFmpeg command. Existing scripts retain their original
+commands. To accelerate an older recording, run `./unvr` on its log.
+Set `gpu_render=no` for CPU exports from the viewer. For individual logs,
+`--backend cpu` forces FFmpeg and `--backend nvidia` disables fallback.
+
+The GPU path supports NVDEC-compatible 8-bit YUV 4:2:0 half-equirectangular
+VR180, SBS (either eye) or top/bottom (first eye), Flat or Stereographic
+2D output, and centered crops. Other formats use FFmpeg. Projection geometry
+follows [FFmpeg v360](https://github.com/FFmpeg/FFmpeg/blob/n8.1/libavfilter/vf_v360.c).
+
+Build once in MSYS2 UCRT64 with Python 3, g++, the CUDA toolkit
+(`CUDA_PATH` including NVRTC), and FFmpeg development libraries installed.
+Run from the checkout with the UCRT64 bin directory on PATH:
+
+```sh
+python gpu/build.py
+```
+
+The executable is local to this checkout. Rebuild after changing the CUDA
+kernel or upgrading the FFmpeg library ABI. The launchers need Python on
+PATH for accelerated exports. The helper checks for a usable CUDA device
+and initializes the hardware codecs at render time.
+
+## Live preview
+
+The live preview uses FFmpeg's CPU v360 filter. Video decoding can
+be offloaded using mpv's copy-back hardware decoding
 modes (`auto-copy`, `nvdec-copy`, `vaapi-copy`, `d3d11va-copy`, ...).
 Copy-back is required: non-copy modes keep frames in GPU memory where the
 CPU filter cannot reach them and playback fails with a filter format error.
@@ -177,7 +208,7 @@ Additional controls:
 
 - `t` switch the eye you're looking through between left and right
 - `e` switch the video scaler
-- `x` cycle vertical (portrait) crop: off -> 9:16 -> 2:3 -> 3:4 -> 1:1 -> off
+- `x` cycle vertical (portrait) crop: off -> 3:4 -> 9:16 -> 2:3 -> 1:1 -> off
 - `g` toggle mouse smoothing
 - `n` start / stop logging head motions to file (for later rendering)
 - `?` display reminder of keyboard and mouse controls
@@ -256,7 +287,7 @@ reprojecting a sphere onto a flat frame.
 Press `x` (configurable as `vertical_crop`) to crop the projected 2D view to
 a portrait aspect - a centered cut of the normal 16:9 projection, useful for
 producing vertical clips. The key cycles through the aspect list from
-`vertical_aspects` in the config (default `9:16,2:3,3:4,1:1`) and back to
+`vertical_aspects` in the config (default `3:4,9:16,2:3,1:1`) and back to
 off. Recording honors the crop: sections recorded with a crop active export
 as vertical video at 1080p height (9:16 -> 608x1080, 2:3 -> 720x1080,
 3:4 -> 810x1080, 1:1 -> 1080x1080) - exactly the view you saw.
@@ -273,55 +304,67 @@ Notes:
   separate script opts; use the config file for multiple aspects, or pass a
   single one, e.g. `--script-opts=...,360plugin-vertical_aspects=9:16`.
 
-# Recording a session and rendering it to 2D with ffmpeg
+# Recording and rendering
 
-The workflow to capture a "virtual camera" pass through a VR video and bake
-it into a normal 2D clip:
+## Output folders
 
-1. Start the video with the plugin enabled (wrapper script, .bat/shortcut,
-   or the `--script=...` command line above).
-2. Frame your view (look around, zoom, pick the eye) and press `n` to start
-   recording. An OSD timer shows `Recording:HH:MM:SS` while active.
-3. Keep watching and moving the view; every head movement is logged with
-   timestamps.
-4. Press `n` again to stop the section (or just quit - the log is closed
-   automatically on exit). You can press `n` repeatedly to record several
-   independent sections of the same video.
-5. Quit mpv. For each recorded section you get a motion log named
-   `{videoFilename}_3dViewHistory_{N}.txt` - a list of timestamped ffmpeg
-   `sendcmd` commands that replay your view animation - plus one combined
-   conversion script:
-   - `convert_3dViewHistory.sh` on Linux/macOS (already executable)
-   - `convert_3dViewHistory.bat` on Windows
-6. Run that script from the same directory to render the 2D clips:
+Both launchers use the repository's `script-opts/360plugin.conf` as the
+only plugin configuration file. Edit it in the same checkout as the
+launcher and restart the viewer. Use unquoted paths. For example,
 
-   ```sh
-   ./convert_3dViewHistory.sh        # Linux
-   convert_3dViewHistory.bat         # Windows
-   ```
-
-   Each section renders (CRF 17, preset slower, 1920x1080) to
-   `{videoFilename}_2d_{NNN}.mp4`.
-
-On Windows under MSYS2, use the included `unvr` wrapper to render one motion
-log. It converts Windows and UNC paths before invoking ffmpeg and requires
-Python 3:
-
-```sh
-./unvr video_3dViewHistory_1.txt
-./unvr --print video_3dViewHistory_1.txt  # inspect without running ffmpeg
+```ini
+recordings_dir=D:/Video/unvr-recordings
+render_dir=D:/Video/unvr-rendered
 ```
 
-The exact ffmpeg command for each section is also embedded as a comment at
-the end of its motion log file, so you can tweak quality settings or re-run
-sections individually.
+- `recordings_dir` holds motion logs and conversion scripts.
+- `render_dir` holds the rendered MP4 files.
+- Either blank setting uses mpv's working directory. Relative paths also
+  start there. The Windows launcher uses the folder containing the batch
+  file. The Linux launcher uses the directory where it was started.
+- Launcher and command-line script options take precedence. The launchers
+  ignore the copy of `360plugin.conf` in mpv's configuration directory.
+  Loading the plugin directly without a launcher uses mpv's normal
+  script configuration.
 
-Caveats:
+Missing directories are created
+as needed. Changes apply to future recordings. Saved commands retain their
+original output paths.
 
-- Run the conversion from the same directory where the logs were written
-  (the ffmpeg command references the log file by relative name).
-- Video filenames containing `'`, `:` or `,` will break the generated ffmpeg
-  filter arguments; rename such files before recording.
+## Record and render
+
+At the end of a video, recording stops automatically. The launchers
+advance through playlists and pause on the last frame of the final clip.
+You can click **Render**, seek back, drop another video, or press `q` to quit.
+
+1. Frame the view and click **Record** or press `n`. The timer follows
+   playback time. The log stores camera movements, so keep the source
+   video available.
+2. Click **Stop** or press `n` again. Each section gets a
+   `{videoFilename}_3dViewHistory_{N}.txt` log. Numbering skips existing
+   logs and MP4 files.
+3. Click **Render** to export the most recently stopped section in this
+   player session. Keep mpv open until FFmpeg finishes. The button reads
+   **Busy** during export. An interruption can leave a `.part.mp4` file.
+   The final filename remains available for a retry.
+4. Click **Logs** to open the recordings folder. To render all missing
+   clips from a session, run its `convert_3dViewHistory.bat` on Windows
+   or `convert_3dViewHistory.sh` on Linux/macOS. A new player session
+   uses a numbered script if the name is taken. Each stopped section is
+   added immediately. Quitting also closes an active section.
+
+FFmpeg must be on PATH. Output files are named
+`{videoFilename}_2d_{NNN}.mp4` (1920x1080 before cropping). The CPU
+fallback uses CRF 17 and preset slower. Existing MP4 files are skipped. To replace a render,
+move the previous file first.
+
+For an individual saved log, the MSYS2 wrapper requires Python 3 and
+accepts Windows and UNC paths. Use `--print` to inspect the saved FFmpeg command.
+
+```sh
+./unvr "/d/Video/unvr-recordings/video.mp4_3dViewHistory_1.txt"
+./unvr --print "/d/Video/unvr-recordings/video.mp4_3dViewHistory_1.txt"
+```
 
 # License
 

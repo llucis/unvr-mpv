@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the final suggested FFmpeg command from a 3dViewHistory text file."""
+"""Render a 3dViewHistory log using the optional NVIDIA backend or FFmpeg."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 COMMAND_RE = re.compile(r"^\s*(?:#\s*)?(ffmpeg(?:\.exe)?\s+.+?)\s*$", re.IGNORECASE)
@@ -73,16 +74,79 @@ def prepare(command: str, command_file: Path) -> list[str]:
         command_name = filter_escape(command_file.name)
         replacement = f"sendcmd=filename={command_name}"
         if SENDCMD_RE.search(argv[filter_index]):
-            argv[filter_index] = SENDCMD_RE.sub(replacement, argv[filter_index])
+            argv[filter_index] = SENDCMD_RE.sub(lambda _: replacement, argv[filter_index])
         else:
             fail("the FFmpeg filter does not contain a sendcmd filename")
 
     return argv
 
 
+AXES = ("yaw", "pitch", "roll", "d_fov")
+EXPR = re.compile(
+    r"\[expr\] v360 (yaw|pitch|roll|d_fov) "
+    r"'lerp\(([-\d.]+),([-\d.]+),\(T-([\d.]+)\)/([\d.]+)\)'"
+)
+
+
+def gpu_timeline(argv: list[str], log: Path) -> str:
+    """Translate only the viewer's known v360/sendcmd subset."""
+    graph = argv[argv.index("-filter_complex")+1].split(",sendcmd=")[0]
+    match = re.fullmatch(
+        r"(hflip,)?v360=hequirect:(flat|sg):in_stereo=(sbs|tb):out_stereo=2d:"
+        r"reset_rot=1:id_fov=180(?:\.0+)?:(.+?):w=1920(?:\.0+)?:h=1080(?:\.0+)?:"
+        r"interp=cubic:h_flip=([01]),setsar=sar=1(?:\.0+)?(?:,crop=(\d+):(\d+))?", graph)
+    if not match:
+        raise ValueError("unsupported filter graph")
+    flip, projection, stereo, angles, right, width, height = match.groups()
+    if bool(flip) != (right == "1") or (flip and stereo == "tb"):
+        raise ValueError("unsupported eye selection")
+    initial = dict(item.split("=") for item in angles.split(":"))
+    if set(initial) != set(AXES):
+        raise ValueError("unexpected camera parameters")
+    lines = [" ".join([argv[argv.index("-ss")+1], argv[argv.index("-to")+1],
+                       width or "1920", height or "1080", str(int(stereo == "tb")),
+                       right, str(int(projection == "sg")), *(initial[k] for k in AXES)])]
+    previous = 0.
+    for line in log.read_text(encoding="utf-8-sig").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        interval, expressions = line.split(None, 1)
+        start, end = interval.split("-")
+        if float(start) < previous or float(end) < float(start):
+            raise ValueError("non-monotonic recording")
+        previous = float(end)
+        if not expressions.endswith(";"):
+            raise ValueError("incomplete motion record")
+        for expr in expressions[:-1].split(", "):
+            op = EXPR.fullmatch(expr.strip())
+            if not op:
+                raise ValueError("unsupported motion command")
+            axis, a, b, origin, duration = op.groups()
+            lines.append(" ".join([start, end, str(AXES.index(axis)), a, b, origin, duration]))
+    return "\n".join(lines) + "\n"
+
+
+def render_gpu(helper: Path, argv: list[str], log: Path, output: Path) -> None:
+    timeline = gpu_timeline(argv, log)
+    source = argv[argv.index("-i")+1]
+    start = argv[argv.index("-ss")+1]
+    duration = float(argv[argv.index("-to")+1]) - float(start)
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".unvr-") as tmp:
+        video = Path(tmp, "video.mp4")
+        subprocess.run([helper, source, video], cwd=log.parent,
+                       input=timeline.encode("ascii"), check=True)
+        # Mux the projected stream without another video encode. Decode only
+        # the selected source audio interval, including non-AAC inputs.
+        subprocess.run([argv[0], "-nostdin", "-v", "error", "-n", "-i", video,
+                        "-ss", start, "-t", str(duration), "-i", source,
+                        "-map", "0:v:0", "-map", "1:a:0?", "-c:v", "copy",
+                        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+                        output], cwd=log.parent, check=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Run the final suggested FFmpeg command in a 3dViewHistory text file."
+        description=__doc__
     )
     parser.add_argument(
         "--print",
@@ -90,6 +154,8 @@ def main() -> int:
         dest="print_only",
         help="print the prepared command without running it",
     )
+    parser.add_argument("--backend", choices=("auto", "cpu", "nvidia"), default="auto")
+    parser.add_argument("--output", type=Path, help="override the destination MP4")
     parser.add_argument("command_file", type=Path, metavar="FILE.txt")
     args = parser.parse_args()
 
@@ -100,18 +166,33 @@ def main() -> int:
         fail(f"file not found: {command_file}")
 
     argv = prepare(read_last_command(command_file), command_file)
+    if args.output:
+        argv[-1] = str(args.output.resolve())
     ffmpeg_path = shutil.which(argv[0])
     if ffmpeg_path is None:
         fail(f"{argv[0]} is not available on PATH")
 
-    output = sys.stdout if args.print_only else sys.stderr
-    print(f"cd {shlex.quote(command_file.parent.as_posix())}", file=output)
-    print(shlex.join(argv), file=output)
     if args.print_only:
+        print(f"cd {shlex.quote(command_file.parent.as_posix())}")
+        print(shlex.join(argv))
         return 0
 
     argv[0] = ffmpeg_path
+    helper = Path(__file__).resolve().parent / "gpu" / ("unvr-gpu.exe" if sys.platform == "win32" else "unvr-gpu")
+    destination = command_file.parent / argv[-1]
+    if destination.exists():
+        fail(f"output exists: {destination}")
+    if args.backend == "nvidia" or (args.backend == "auto" and helper.is_file()):
+        try:
+            print("Trying NVIDIA render...", file=sys.stderr)
+            render_gpu(helper, argv, command_file, destination)
+            return 0
+        except (ValueError, OSError, subprocess.CalledProcessError) as error:
+            if args.backend == "nvidia" or destination.exists():
+                fail(str(error))
+            print(f"GPU render unavailable ({error}), using FFmpeg", file=sys.stderr)
     try:
+        print(shlex.join(argv), file=sys.stderr)
         return subprocess.run(argv, cwd=command_file.parent, check=False).returncode
     except OSError as error:
         fail(f"cannot start FFmpeg: {error}")
