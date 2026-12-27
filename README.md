@@ -108,7 +108,8 @@ commands. To accelerate an older recording, run `./unvr` on its log.
 Set `gpu_render=no` for CPU exports from the viewer. For individual logs,
 `--backend cpu` forces FFmpeg and `--backend nvidia` disables fallback.
 
-The GPU path supports NVDEC-compatible 8-bit YUV 4:2:0 half-equirectangular
+The GPU path supports NVDEC-compatible 8-bit YUV 4:2:0 (limited or full
+range) half-equirectangular
 VR180, SBS (either eye) or top/bottom (first eye), Flat or Stereographic
 2D output, and centered crops. Other formats use FFmpeg. Projection geometry
 follows [FFmpeg v360](https://github.com/FFmpeg/FFmpeg/blob/n8.1/libavfilter/vf_v360.c).
@@ -125,6 +126,16 @@ The executable is local to this checkout. Rebuild after changing the CUDA
 kernel or upgrading the FFmpeg library ABI. The launchers need Python on
 PATH for accelerated exports. The helper checks for a usable CUDA device
 and initializes the hardware codecs at render time.
+
+On Windows, the launcher prioritizes the MSYS2 UCRT64 bin directory for
+Python, FFmpeg and their runtime DLLs. It checks `C:\Prog\msys2\ucrt64\bin`
+and `C:\msys64\ucrt64\bin`. For a different installation, set
+`UNVR_UCRT64_BIN` to its UCRT64 bin directory. Standalone conversions
+also check the directory containing Python. These PATH changes apply only
+to the launched processes. Newly generated conversion batch files set
+their own PATH before running Python or FFmpeg, including when opened
+directly from Explorer. They remember the recording session's UCRT64
+directory unless the calling environment sets `UNVR_UCRT64_BIN`.
 
 ## Live preview
 
@@ -223,7 +234,10 @@ Leave the other input projections alone unless the source uses that mapping.
 
 - `r` toggle stereo mode between top/bottom and side-by-side
 - `b` cycle input fov bounds between 180, 360 and 90
-- `1` cycle through input projections
+- `1` cycles the **Source** mapping through `hequirect`, `equirect`,
+  `fisheye`, `pannini`, `cylindrical` and `sg`. A mismatch can warp the
+  image. **More > Reset VR180** restores `hequirect`, 180 degrees and
+  side-by-side input while preserving your zoom, crop and output view.
 - `2` cycle through output projections: flat -> sg -> pannini ->
   cylindrical (see "Zoom, FOV and distortion" below for the trade-offs)
 - `p` cycle through 2D output modes including flat 2D, reprojected side by
@@ -243,11 +257,17 @@ file, or override them in your `input.conf` file as usual.
 
 # Zoom, FOV and distortion
 
-Zooming (`=`/`-` or the mouse wheel) is a field-of-view change: it adjusts
-the output `d_fov` (30-150 degrees), exactly like changing lens focal
-length on a camera that never moves. There is no separate "move closer"
-operation - the source is a video from a fixed camera position with no
-depth information, so getting "closer" always means narrowing the FOV.
+The zoom controls (`=`/`-` or the mouse wheel) use a 30-150 degree scale
+based on the diagonal of the full 16:9 Flat view. Zooming in narrows the
+field of view. The camera position stays fixed.
+
+With a portrait or square crop, Flat and Stereographic (SG) match the
+vertical angle along the center of the frame. The toolbar shows this
+angle with a **V**. For example, at 127 degrees with a 3:4 crop, both
+views cover about 89 degrees vertically. SG uses a 159.4-degree diagonal
+before cropping to achieve that framing. The sides and corners still
+differ between projections. With the crop off, SG uses the displayed
+diagonal directly.
 
 If people look warped, the distortion has two independent sources:
 
@@ -275,9 +295,9 @@ To compensate for (1):
   - `cylindrical` suits panoramas. Horizontal lines away from the
     horizon curve.
 
-The projection selected when recording stops applies to the entire
-exported section. Stop recording, change projection, then start a new
-section to keep both views.
+Each recording uses the output projection and crop selected when it
+starts. Switching projections during recording changes the preview only.
+Start a new section to record a different projection.
 Note that mouse-look panning at wide FOV always shows some "swimming" at
 the frame edges regardless of projection - that is inherent to
 reprojecting a sphere onto a flat frame.

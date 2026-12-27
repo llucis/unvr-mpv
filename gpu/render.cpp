@@ -99,7 +99,10 @@ int main(int argc, char **argv) try {
     auto tb = stream->time_base;
     auto dec = avcodec_alloc_context3(decoder);
     check(avcodec_parameters_to_context(dec,stream->codecpar));
-    if (dec->pix_fmt != AV_PIX_FMT_YUV420P || dec->width%4 || dec->height%4)
+    // FFmpeg also reports full-range 8-bit HEVC as yuvj420p. NVDEC
+    // delivers the same NV12 layout for both ranges.
+    const bool fullRange = dec->pix_fmt == AV_PIX_FMT_YUVJ420P;
+    if ((!fullRange && dec->pix_fmt != AV_PIX_FMT_YUV420P) || dec->width%4 || dec->height%4)
         throw std::runtime_error("Expected 8-bit 4:2:0 stereo video");
     AVBufferRef *device = nullptr;
     check(av_hwdevice_ctx_create(&device,AV_HWDEVICE_TYPE_CUDA,nullptr,nullptr,0));
@@ -128,7 +131,7 @@ int main(int argc, char **argv) try {
     enc->colorspace = dec->colorspace;
     enc->color_primaries = dec->color_primaries;
     enc->color_trc = dec->color_trc;
-    enc->color_range = dec->color_range;
+    enc->color_range = fullRange ? AVCOL_RANGE_JPEG : dec->color_range;
     enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     enc->hw_frames_ctx = av_hwframe_ctx_alloc(device);
     if (!enc->hw_frames_ctx) throw std::runtime_error("Cannot allocate frame pool");

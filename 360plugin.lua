@@ -197,6 +197,36 @@ end
 local verticalAspects = parseVerticalAspects(opts.vertical_aspects)
 local verticalCropInd = 0	-- 0 = crop off
 local init_cropFilter = ''	-- export crop clause, captured at recording start
+local init_projection, init_portrait
+
+-- Zoom stays on the Flat 16:9 diagonal scale. Portrait crops keep the full
+-- height, so match the rays at the top and bottom of the center column.
+-- At radius r (relative to the half-diagonal), the angle from the center
+-- is atan(r*tan(D/2)) for Flat and 2*atan(r*tan(D/4)) for SG.
+local heightRadius = 9 / math.sqrt(16*16 + 9*9)
+local function verticalHalfAngle()
+	return math.atan(heightRadius * math.tan(math.rad(dfov)/2))
+end
+
+local function portraitActive()
+	local a = verticalAspects[verticalCropInd]
+	return outputMode == "2d" and a and a.w <= a.h
+end
+
+local function projectionFov(projection, portrait)
+	if projection == "sg" and portrait then
+		return math.deg(4*math.atan(math.tan(verticalHalfAngle()/2) / heightRadius))
+	end
+	return dfov
+end
+
+local function zoomDescription()
+	if portraitActive() and (outputProjection == "flat" or outputProjection == "sg") then
+		return string.format("%.1f° vertical / %.1f° diagonal before crop",
+			math.deg(2*verticalHalfAngle()), projectionFov(outputProjection, true))
+	end
+	return string.format("Diagonal FOV: %g°", dfov)
+end
 
 -- Returns ',crop=W:H' (centered) for the given output frame size, or '' when
 -- the crop is off. Cropping a side-by-side or anaglyph frame is ill-defined,
@@ -390,7 +420,19 @@ local function appendBatch(job)
 			i = i+1
 		until batchPath
 		if isWindows then
-			header = '@echo off\nsetlocal DisableDelayedExpansion\nchcp 65001 >nul\npushd "%~dp0" || exit /b 1\n'
+			-- Explorer starts a fresh shell for the conversion script. Preserve
+			-- the launcher's runtime selection for Python and direct FFmpeg.
+			header = '@echo off\nsetlocal DisableDelayedExpansion\nchcp 65001 >nul\n'
+			local runtime = os.getenv("UNVR_UCRT64_BIN")
+			if runtime and runtime ~= "" and not runtime:find('["\r\n]') then
+				header = header..'if not defined UNVR_UCRT64_BIN set '..
+					shellQuote("UNVR_UCRT64_BIN="..runtime)..'\n'
+			end
+			header = header..[=[if not defined UNVR_UCRT64_BIN if exist "C:\Prog\msys2\ucrt64\bin\ffmpeg.exe" set "UNVR_UCRT64_BIN=C:\Prog\msys2\ucrt64\bin"
+if not defined UNVR_UCRT64_BIN if exist "C:\msys64\ucrt64\bin\ffmpeg.exe" set "UNVR_UCRT64_BIN=C:\msys64\ucrt64\bin"
+if defined UNVR_UCRT64_BIN set "PATH=%UNVR_UCRT64_BIN%;%PATH%"
+pushd "%~dp0" || exit /b 1
+]=]
 		else
 			header = '#!/bin/sh\ncd "$(dirname "$0")" || exit 1\n'
 			run({"chmod","+x",batchPath})
@@ -506,13 +548,19 @@ local writeHeadPositionChange = function()
 		end
 		local maximumTimeoutReached = movementDuration > 5.0
 
+		-- Keep every logged zoom in the projection and crop of this section.
+		if initPass then
+			init_projection = outputProjection
+			init_portrait = portraitActive()
+		end
+		local recordedFov = projectionFov(init_projection, init_portrait)
 		-- The ffmpeg filter starts with the view captured for this section.
 		-- Do not interpolate from the final view of an earlier recording.
 		if initPass then
 			last_pitch = pitch
 			last_yaw   = yaw
 			last_roll  = roll
-			last_dfov  = dfov
+			last_dfov  = recordedFov
 		end
 
 		if initPass or pitch ~= last_pitch or maximumTimeoutReached then
@@ -531,16 +579,16 @@ local writeHeadPositionChange = function()
 		end 
 		last_roll=roll
 
-		if initPass or dfov ~= last_dfov or maximumTimeoutReached then
-			changedValues[#changedValues+1]= string.format(", [expr] v360 d_fov 'lerp(%.3f,%.3f,(T-%.3f)/%.3f)'",last_dfov,dfov,lasttimePos,movementDuration)
+		if initPass or recordedFov ~= last_dfov or maximumTimeoutReached then
+			changedValues[#changedValues+1]= string.format(", [expr] v360 d_fov 'lerp(%.3f,%.3f,(T-%.3f)/%.3f)'",last_dfov,recordedFov,lasttimePos,movementDuration)
 		end 
-		last_dfov=dfov
+		last_dfov=recordedFov
 
 		if initPass then
 			init_pitch = pitch
 			init_yaw   = yaw
 			init_roll  = roll
-			init_dfov  = dfov
+			init_dfov = recordedFov
 			-- The export frame size cannot change mid-section, so the crop
 			-- active when the recording starts is the one that gets rendered.
 			init_cropFilter = cropClause(1920.0, 1080.0)
@@ -579,7 +627,8 @@ local printRecordingStatus = function()
 		local currentTime = mp.get_property("time-pos")
 		if currentTime ~= nil and startTime ~= nil then
 			recordingTimePos = currentTime
-			mp.osd_message(string.format("Recording:%s", SecondsToClock(currentTime - startTime)), 10)
+			local note = outputProjection ~= init_projection and (" (export: "..init_projection..")") or ""
+			mp.osd_message("Recording:"..SecondsToClock(currentTime - startTime)..note, 10)
 		end
 	end
 end
@@ -592,7 +641,8 @@ updateFilters = function ()
 	end
 	updateAwaiting = true
 	-- One label for the entire graph lets vf add replace only our filters.
-	local filterString = string.format("@vrrev:lavfi=[%sv360=%s:%s:reset_rot=1:in_stereo=%s:out_stereo=%s:id_fov=%s:d_fov=%.3f:yaw=%.3f:pitch=%s:roll=%.3f:w=%d:h=%d:h_flip=%s:interp=%s,setsar=sar=%.3f%s%s]",in_flip,inputProjection,outputProjection,in_stereo,out_stereo,idfov,dfov,yaw,pitch,roll,res*192,res*108,h_flip,scaling,sarOutput,anaglyph_filter,cropClause(res*192, res*108))
+	local nativeFov = projectionFov(outputProjection, portraitActive())
+	local filterString = string.format("@vrrev:lavfi=[%sv360=%s:%s:reset_rot=1:in_stereo=%s:out_stereo=%s:id_fov=%s:d_fov=%.3f:yaw=%.3f:pitch=%s:roll=%.3f:w=%d:h=%d:h_flip=%s:interp=%s,setsar=sar=%.3f%s%s]",in_flip,inputProjection,outputProjection,in_stereo,out_stereo,idfov,nativeFov,yaw,pitch,roll,res*192,res*108,h_flip,scaling,sarOutput,anaglyph_filter,cropClause(res*192, res*108))
 	filterIsOn = true
 	mp.command_native_async({"no-osd", "vf", "add", filterString}, updateComplete)
 	writeHeadPositionChange()
@@ -705,7 +755,7 @@ end
 local increment_zoom = function (inc)
 	dfov = dfov+inc
 	dfov = math.max(math.min(150, dfov), 30)
-	mp.osd_message(string.format("D-Fov: %s°", dfov), 0.5)
+	mp.osd_message(zoomDescription(), 1)
 	updateFilters()
 end
 
@@ -823,10 +873,27 @@ local switchEye = function()
 end
 
 
+local sourceHints = {
+	hequirect = "Half-equirectangular VR180",
+	equirect = "Full equirectangular panorama",
+	fisheye = "Circular fisheye source only",
+	pannini = "Pannini source only",
+	cylindrical = "Cylindrical panorama only",
+	sg = "Stereographic source only",
+}
+
 local cycleInputProjection = function()
 	inputProjectionInd = inputProjectionInd % #inputProjections + 1
 	inputProjection    = inputProjections[inputProjectionInd]
-	mp.osd_message(string.format("Input projection: %s ",inputProjection),0.5)
+	mp.osd_message("Source: "..inputProjection.." / "..sourceHints[inputProjection]..
+		"\nMore > Reset VR180 restores hequirect, 180 degrees, SBS", 2.5)
+	updateFilters()
+end
+
+local function resetVR180()
+	inputProjectionInd, inputProjection = 1, inputProjections[1]
+	idfov, in_stereo = 180, "sbs"
+	mp.osd_message("Source restored: hequirect / 180 degrees / SBS", 2)
 	updateFilters()
 end
 
@@ -834,7 +901,7 @@ local selectOutput = function(index)
 	if index == outputProjectionInd then return end
 	outputProjectionInd = index
 	outputProjection    = outputProjections[outputProjectionInd]
-	mp.osd_message(string.format("Output projection: %s",outputProjection),0.5)
+	mp.osd_message(outputProjection.." / "..zoomDescription(), 1.5)
 	updateFilters()
 end
 
@@ -919,7 +986,7 @@ local closeCurrentLog = function(endTime)
 			log=fileobjectFilename, output=outputPath,
 			graph=string.format(
 				'%sv360=%s:%s:in_stereo=%s:out_stereo=%s:reset_rot=1:id_fov=%s:d_fov=%.3f:yaw=%.3f:pitch=%.3f:roll=%.3f:w=1920:h=1080:interp=cubic:h_flip=%s,setsar=sar=%.3f%s',
-				in_flip,inputProjection,outputProjection,in_stereo,out_stereo,idfov,init_dfov,
+				in_flip,inputProjection,init_projection,in_stereo,out_stereo,idfov,init_dfov,
 				init_yaw,init_pitch,init_roll,h_flip,sarOutput,init_cropFilter)
 		}
 		local ok = file_object:write('# ',commandLine(job,false),'\n#\n')
@@ -1102,18 +1169,24 @@ function toolbar.draw()
 		"Specialty wide view with upright verticals",
 		"Panoramas with curved horizontal lines",
 	}
-	button(128, outputProjectionInd > 2 and names[outputProjectionInd] or "Projection", "cycle_output",
-		nil, outputProjectionInd > 2 and "active", "Cycle all four output projections")
+	button(154, "Source "..inputProjection, "cycle_input", nil, nil, sourceHints[inputProjection])
+	local specialty = outputProjectionInd > 2
+	button(specialty and 108 or 72, specialty and names[outputProjectionInd] or "View", "cycle_output",
+		nil, specialty and "active", "Cycle output projection")
 	local function projection(i, units)
 		button(units, names[i], nil, function() selectOutput(i) end, i == outputProjectionInd and "active", descriptions[i])
 	end
-	projection(1,86)
-	projection(2,166)
+	projection(1,48)
+	if specialty then
+		button(70, "SG", nil, function() selectOutput(2) end, nil, "Stereographic view")
+	else
+		projection(2,106)
+	end
 	-- Fill the advice area last so hover hints can use it too.
 	local adviceGroup = group
 	if toolbar.expanded then
 		group = group+1
-		button(142, "In  "..inputProjection, "cycle_input", nil, nil, "Match the source. VR180 usually uses hequirect")
+		button(142, "Reset VR180", nil, resetVR180, nil, "Source: hequirect / 180 / SBS")
 		button(84, string.format("%g°",idfov), "switch_bounds", nil, nil, "Source FOV. Use In / Out to zoom")
 		button(66, in_stereo:upper(), "switch_stereo", nil, nil, "Source layout: side by side / top and bottom")
 		button(88, outputMode, "switch_output_sbs", nil, nil, "Output mode: 2D, stereo or anaglyph")
@@ -1126,6 +1199,9 @@ function toolbar.draw()
 	group = adviceGroup
 	local tip = suggestedOutput()
 	local reason = tip == 1 and "straight lines" or "less edge stretch"
+	if portraitActive() and (outputProjection == "flat" or outputProjection == "sg") then
+		reason = string.format("%s / %.0f° V",tip == 1 and "lines" or "less stretch", math.deg(2*verticalHalfAngle()))
+	end
 	local prefix = (tip == outputProjectionInd and "Keep " or "Try ")..names[tip]
 	offset = 230
 	button(72, "Logs", nil, function() openFolder(logs) end, nil, "Open recordings folder")

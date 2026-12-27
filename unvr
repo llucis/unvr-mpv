@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import re
 import shlex
@@ -144,7 +145,25 @@ def render_gpu(helper: Path, argv: list[str], log: Path, output: Path) -> None:
                         output], cwd=log.parent, check=True)
 
 
+def configure_windows_runtime() -> None:
+    """Use matching FFmpeg and MinGW DLLs even when launched by Explorer."""
+    if os.name != "nt":
+        return
+    import ctypes
+    # Report loader failures via subprocess exit status instead of a modal
+    # Windows dialog that stalls unattended conversion.
+    kernel = ctypes.windll.kernel32
+    kernel.SetErrorMode(kernel.GetErrorMode() | 0x8003)
+    for folder in (os.environ.get("UNVR_UCRT64_BIN"), Path(sys.executable).parent,
+                   r"C:\Prog\msys2\ucrt64\bin", r"C:\msys64\ucrt64\bin"):
+        if folder and all((Path(folder) / name).is_file()
+                          for name in ("ffmpeg.exe", "libstdc++-6.dll", "libgcc_s_seh-1.dll")):
+            os.environ["PATH"] = str(folder) + os.pathsep + os.environ.get("PATH", "")
+            break
+
+
 def main() -> int:
+    configure_windows_runtime()
     parser = argparse.ArgumentParser(
         description=__doc__
     )
